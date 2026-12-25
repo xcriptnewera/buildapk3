@@ -1,0 +1,90 @@
+name: Build Flutter APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID unik'
+        required: true
+        type: string
+      userId:
+        description: 'User ID'
+        required: false
+        default: '0'
+        type: string
+      payload:
+        description: 'JSON payload dari bot'
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Parse Payload & Download ZIP
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          MODE=$(echo "$PAYLOAD" | jq -r '.mode // "zip"')
+          URL=$(echo "$PAYLOAD" | jq -r '.url')
+          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // "release"')
+
+          echo "MODE=$MODE" >> $GITHUB_ENV
+          echo "URL=$URL" >> $GITHUB_ENV
+          echo "BUILD_TYPE=$BUILD_TYPE" >> $GITHUB_ENV
+
+          curl -L --retry 3 -o project.zip "$URL"
+
+      - name: Extract ZIP
+        run: unzip -o project.zip -d project
+
+      - name: Ratakan folder jika ada subfolder
+        run: |
+          PUBSPEC=$(find project -name pubspec.yaml | head -n 1)
+          if [ -n "$PUBSPEC" ]; then
+            DIR=$(dirname "$PUBSPEC")
+            if [ "$DIR" != "project" ]; then
+              shopt -s dotglob
+              mv "$DIR"/* project/
+            fi
+          fi
+          ls -la project
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter 3.35.7 (Dart 3.9.2)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          cache: true
+
+      - name: Cek versi Flutter & Dart
+        working-directory: project
+        run: |
+          flutter --version
+          dart --version
+
+      - name: Install dependencies
+        working-directory: project
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: project
+        run: |
+          BT=$(echo "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')
+          if [ "$BT" = "debug" ]; then
+            flutter build apk --debug --no-tree-shake-icons
+          else
+            flutter build apk --release --no-tree-shake-icons
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: project/build/app/outputs/flutter-apk/*.apk
