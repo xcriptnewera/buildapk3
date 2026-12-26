@@ -41,14 +41,29 @@ jobs:
 
       - name: Ratakan folder jika ada subfolder
         run: |
-          PUBSPEC=$(find project -name pubspec.yaml | head -n 1)
-          if [ -n "$PUBSPEC" ]; then
-            DIR=$(dirname "$PUBSPEC")
-            if [ "$DIR" != "project" ]; then
-              shopt -s dotglob
-              mv "$DIR"/* project/
-            fi
+          PUBSPEC=$(find project -maxdepth 3 -name pubspec.yaml -not -path '*/.*' | head -n 1)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "❌ pubspec.yaml tidak ditemukan di ZIP"
+            find project -maxdepth 3 -type f | head -n 50
+            exit 1
           fi
+
+          DIR=$(dirname "$PUBSPEC")
+
+          if [ "$DIR" != "project" ]; then
+            echo "Memindahkan isi $DIR ke project/"
+            shopt -s dotglob
+            mv "$DIR"/* project/
+            shopt -u dotglob
+            rmdir "$DIR" 2>/dev/null || true
+          fi
+
+          if [ ! -f project/pubspec.yaml ]; then
+            echo "❌ pubspec.yaml tidak ada di root project setelah flatten"
+            exit 1
+          fi
+
           ls -la project
 
       - name: Set up Java 17
@@ -68,6 +83,93 @@ jobs:
         run: |
           flutter --version
           dart --version
+
+      - name: Perbaiki struktur Android
+        working-directory: project
+        run: |
+          rm -rf .dart_tool build
+
+          PROJ_NAME=$(grep -E '^name:\s*' pubspec.yaml | sed -E 's/name:\s*//' | tr -d "'\"" | tr -d '\r' | head -n 1)
+          echo "Project name: $PROJ_NAME"
+
+          if [ -d android ]; then
+            rm -rf android_orig
+            mv android android_orig
+
+            # Buang cache Gradle/Kotlin dari ZIP agar tidak mengganggu
+            rm -rf android_orig/.gradle android_orig/.kotlin android_orig/build android_orig/app/build
+          fi
+
+          # Buat ulang folder android dengan template Flutter 3.35.7 yang valid
+          flutter create --platforms android --project-name "$PROJ_NAME" .
+
+          if [ -d android_orig ]; then
+            APP_GRADLE=$(ls android/app/build.gradle android/app/build.gradle.kts 2>/dev/null | head -n 1)
+
+            if [ -z "$APP_GRADLE" ]; then
+              echo "❌ Gagal menemukan app/build.gradle hasil flutter create"
+              exit 1
+            fi
+
+            # Backup src template
+            mv android/app/src android/app/src_template
+
+            # Kembalikan source Android asli: AndroidManifest, MainActivity, res, dll
+            if [ -d android_orig/app/src ]; then
+              cp -r android_orig/app/src android/app/src
+            else
+              cp -r android/app/src_template android/app/src
+            fi
+
+            # Pastikan MainActivity ada
+            if ! find android/app/src/main -name 'MainActivity.*' | grep -q .; then
+              echo "⚠️ MainActivity tidak ada di src lama, memakai dari template"
+              cp -r android/app/src_template/main/kotlin android/app/src/main/ 2>/dev/null || true
+              cp -r android/app/src_template/main/java android/app/src/main/ 2>/dev/null || true
+            fi
+
+            rm -rf android/app/src_template
+
+            # Kembalikan file konfigurasi tambahan
+            [ -f android_orig/app/proguard-rules.pro ] && cp android_orig/app/proguard-rules.pro android/app/
+            [ -f android_orig/app/google-services.json ] && cp android_orig/app/google-services.json android/app/
+            [ -f android_orig/key.properties ] && cp android_orig/key.properties android/
+
+            # Ambil namespace dan applicationId dari Gradle lama
+            SRC_GRADLE=""
+            [ -f android_orig/app/build.gradle.kts ] && SRC_GRADLE="android_orig/app/build.gradle.kts"
+            [ -z "$SRC_GRADLE" ] && [ -f android_orig/app/build.gradle ] && SRC_GRADLE="android_orig/app/build.gradle"
+
+            NAMESPACE=""
+            APP_ID=""
+
+            if [ -n "$SRC_GRADLE" ]; then
+              NAMESPACE=$(grep -E 'namespace\s*=?\s*["'"'"']' "$SRC_GRADLE" | sed -E 's/.*["'"'"']([^"'"'"']+)["'"'"'].*/\1/' | head -n 1)
+              APP_ID=$(grep -E 'applicationId\s*=?\s*["'"'"']' "$SRC_GRADLE" | sed -E 's/.*["'"'"']([^"'"'"']+)["'"'"'].*/\1/' | head -n 1)
+            fi
+
+            # Fallback ambil package dari MainActivity
+            if [ -z "$APP_ID" ]; then
+              APP_ID=$(grep -rh '^package ' android_orig/app/src/main/kotlin android_orig/app/src/main/java 2>/dev/null | head -n 1 | sed -E 's/package\s+([^ ;]+).*/\1/')
+            fi
+
+            [ -z "$NAMESPACE" ] && NAMESPACE="$APP_ID"
+
+            OLD_DEFAULT="com.example.${PROJ_NAME}"
+
+            if [ -n "$APP_ID" ]; then
+              echo "Namespace: ${NAMESPACE:-$APP_ID}"
+              echo "ApplicationId: $APP_ID"
+
+              sed -i "s/${OLD_DEFAULT}/${NAMESPACE:-$APP_ID}/g" "$APP_GRADLE"
+
+              if [ "$APP_ID" != "$NAMESPACE" ] && [ -n "$NAMESPACE" ]; then
+                sed -i -E "s/(applicationId\s*=?\s*[\"'])$NAMESPACE([\"'])/\1$APP_ID\2/" "$APP_GRADLE"
+              fi
+            fi
+
+            rm -rf android_orig
+          fi
 
       - name: Install dependencies
         working-directory: project
