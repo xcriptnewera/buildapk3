@@ -1,91 +1,152 @@
-name: Build Flutter APK
+name: Build APK
 
 on:
   workflow_dispatch:
     inputs:
-      jobId:
-        description: 'Job ID unik'
+      url:
+        description: 'URL ZIP project'
         required: true
-        type: string
-      userId:
-        description: 'User ID'
-        required: false
-        default: '0'
-        type: string
-      payload:
-        description: 'JSON payload dari bot'
+        default: 'https://github.com/xcriptnewera/buildapk2/releases/download/build-8625152792-1798897825593/PJJ.HIGH.FINALL.zip'
+      build_type:
+        description: 'Build type (release/debug)'
         required: true
-        type: string
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      MODE: zip
+      URL: ${{ github.event.inputs.url }}
+      BUILD_TYPE: ${{ github.event.inputs.build_type }}
+      # Batasi worker Gradle agar hemat RAM runner
+      GRADLE_OPTS: "-Dorg.gradle.workers.max=2 -Dkotlin.compiler.execution.strategy=in-process"
 
     steps:
-      - name: Parse Payload & Download ZIP
-        env:
-          PAYLOAD: ${{ github.event.inputs.payload }}
-        run: |
-          MODE=$(echo "$PAYLOAD" | jq -r '.mode // "zip"')
-          URL=$(echo "$PAYLOAD" | jq -r '.url')
-          BUILD_TYPE=$(echo "$PAYLOAD" | jq -r '.buildType // "release"')
+      # --------------------------------------------------------
+      # 1. Checkout repository
+      # --------------------------------------------------------
+      - name: Checkout
+        uses: actions/checkout@v4
 
-          echo "MODE=$MODE" >> $GITHUB_ENV
-          echo "URL=$URL" >> $GITHUB_ENV
-          echo "BUILD_TYPE=$BUILD_TYPE" >> $GITHUB_ENV
-
-          curl -L --retry 3 -o project.zip "$URL"
-
-      - name: Extract ZIP
-        run: unzip -o project.zip -d project
-
-      - name: Ratakan folder jika ada subfolder
-        run: |
-          PUBSPEC=$(find project -name pubspec.yaml | head -n 1)
-          if [ -n "$PUBSPEC" ]; then
-            DIR=$(dirname "$PUBSPEC")
-            if [ "$DIR" != "project" ]; then
-              shopt -s dotglob
-              mv "$DIR"/* project/
-            fi
-          fi
-          ls -la project
-
-      - name: Set up Java 17
+      # --------------------------------------------------------
+      # 2. Setup Java 17
+      # --------------------------------------------------------
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Flutter 3.35.7 (Dart 3.9.2)
+      # --------------------------------------------------------
+      # 3. Setup Flutter (stable)
+      # --------------------------------------------------------
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'
+          channel: 'stable'
           cache: true
 
-      - name: Cek versi Flutter & Dart
-        working-directory: project
-        run: |
-          flutter --version
-          dart --version
+      # --------------------------------------------------------
+      # 4. Setup Android SDK + NDK
+      # --------------------------------------------------------
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Install dependencies
-        working-directory: project
+      - name: Install NDK 27.0.12077973
+        run: |
+          yes | sdkmanager "ndk;27.0.12077973" "platforms;android-35" "build-tools;35.0.0"
+
+      # --------------------------------------------------------
+      # 5. Download & extract ZIP project
+      # --------------------------------------------------------
+      - name: Download ZIP
+        run: |
+          echo "Downloading: $URL"
+          curl -L -o project.zip "$URL"
+          mkdir -p project
+          unzip -q project.zip -d project
+          echo "Extracted structure:"
+          ls -la project
+
+      # --------------------------------------------------------
+      # 6. Detect project root (jika ada folder nested)
+      # --------------------------------------------------------
+      - name: Detect project root
+        id: detect
+        run: |
+          ROOT=$(find project -maxdepth 2 -name "pubspec.yaml" -printf '%h\n' | head -n1)
+          if [ -z "$ROOT" ]; then
+            echo "❌ pubspec.yaml tidak ditemukan!"
+            exit 1
+          fi
+          echo "Project root: $ROOT"
+          echo "root=$ROOT" >> $GITHUB_OUTPUT
+
+      # --------------------------------------------------------
+      # 7. Flutter pub get
+      # --------------------------------------------------------
+      - name: Flutter pub get
+        working-directory: ${{ steps.detect.outputs.root }}
         run: flutter pub get
 
+      # --------------------------------------------------------
+      # 8. Patch gradle.properties (jaga-jaga jika ZIP lama)
+      # --------------------------------------------------------
+      - name: Patch gradle.properties
+        working-directory: ${{ steps.detect.outputs.root }}
+        run: |
+          GP="android/gradle.properties"
+          if [ -f "$GP" ]; then
+            echo "=== gradle.properties sebelum patch ==="
+            cat "$GP"
+            # Hapus baris jvmargs lama
+            sed -i '/^org.gradle.jvmargs=/d' "$GP"
+            # Tambahkan konfigurasi baru
+            cat >> "$GP" <<'EOF'
+
+# --- Patched by CI ---
+org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m -Dfile.encoding=UTF-8
+org.gradle.daemon=false
+org.gradle.parallel=false
+org.gradle.caching=true
+kotlin.compiler.execution.strategy=in-process
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=512m
+EOF
+            echo "=== gradle.properties sesudah patch ==="
+            cat "$GP"
+          else
+            echo "⚠️ android/gradle.properties tidak ditemukan, skip patch"
+          fi
+
+      # --------------------------------------------------------
+      # 9. Build APK
+      # --------------------------------------------------------
       - name: Build APK
-        working-directory: project
+        working-directory: ${{ steps.detect.outputs.root }}
         run: |
           BT=$(echo "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')
+          echo "Build type: $BT"
           if [ "$BT" = "debug" ]; then
             flutter build apk --debug --no-tree-shake-icons
           else
             flutter build apk --release --no-tree-shake-icons
           fi
 
+      # --------------------------------------------------------
+      # 10. Upload artifact
+      # --------------------------------------------------------
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ github.event.inputs.jobId }}
-          path: project/build/app/outputs/flutter-apk/*.apk
-          
+          name: app-${{ github.event.inputs.build_type || 'release' }}-${{ github.run_number }}
+          path: ${{ steps.detect.outputs.root }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
